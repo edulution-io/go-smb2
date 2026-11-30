@@ -951,20 +951,14 @@ func (fs *Share) createFile(name string, req *CreateRequest, followSymlinks bool
 		return fs.createFileRec(name, req)
 	}
 
-	var responded bool
 	req.CreditCharge, _, err = fs.loanCredit(0)
-	defer func() {
-		if err != nil && !responded {
-			fs.chargeCredit(req.CreditCharge)
-		}
-	}()
 	if err != nil {
 		return nil, err
 	}
 
 	req.Name = name
 
-	res, responded, err := fs.sendRecvResponded(SMB2_CREATE, req)
+	res, err := fs.sendRecv(SMB2_CREATE, req)
 	if err != nil {
 		return nil, err
 	}
@@ -981,26 +975,14 @@ func (fs *Share) createFile(name string, req *CreateRequest, followSymlinks bool
 
 func (fs *Share) createFileRec(name string, req *CreateRequest) (f *File, err error) {
 	for i := 0; i < clientMaxSymlinkDepth; i++ {
-		// creditCharge and responded are per iteration, so that each loan is
-		// returned - or not - on its own merits. A later iteration failing must
-		// not make an earlier one give its credits back a second time.
-		var creditCharge uint16
-		var responded bool
-
-		creditCharge, _, err = fs.loanCredit(0)
-		req.CreditCharge = creditCharge
-		defer func() {
-			if err != nil && !responded {
-				fs.chargeCredit(creditCharge)
-			}
-		}()
+		req.CreditCharge, _, err = fs.loanCredit(0)
 		if err != nil {
 			return nil, err
 		}
 
 		req.Name = name
 
-		res, responded, err := fs.sendRecvResponded(SMB2_CREATE, req)
+		res, err := fs.sendRecv(SMB2_CREATE, req)
 		if err != nil {
 			if rerr, ok := err.(*ResponseError); ok && NtStatus(rerr.Code) == STATUS_STOPPED_ON_SYMLINK {
 				if len(rerr.data) > 0 {
@@ -1055,34 +1037,17 @@ func evalSymlinkError(name string, errData []byte) (string, error) {
 }
 
 func (fs *Share) sendRecv(cmd uint16, req Packet) (res []byte, err error) {
-	res, _, err = fs.sendRecvResponded(cmd, req)
-	return res, err
-}
-
-// sendRecvResponded behaves like sendRecv and additionally reports whether a
-// response packet came back.
-//
-// It exists for the credit accounting. conn.tryHandle charges the credits the
-// server granted the moment it hands a response over, and only then - the path
-// that sets rr.err instead charges nothing. A caller that returns its loan when
-// the call fails must therefore skip that return once a response arrived, or
-// the credits go back twice and the client ends up believing it holds credits
-// the server never granted. Every error accept reports comes from a response
-// that was already charged.
-func (fs *Share) sendRecvResponded(cmd uint16, req Packet) (res []byte, responded bool, err error) {
 	rr, err := fs.send(req, fs.ctx)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 
 	pkt, err := fs.recv(rr)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 
-	res, err = accept(cmd, pkt)
-
-	return res, true, err
+	return accept(cmd, pkt)
 }
 
 func (fs *Share) loanCredit(payloadSize int) (creditCharge uint16, grantedPayloadSize int, err error) {
@@ -1161,7 +1126,11 @@ func (f *File) close() error {
 		Flags: 0,
 	}
 
-	req.CreditCharge = 1
+	creditCharge, _, err := f.fs.loanCredit(0)
+	if err != nil {
+		return err
+	}
+	req.CreditCharge = creditCharge
 
 	req.FileId = f.fd
 
@@ -1388,13 +1357,6 @@ func (f *File) readAtChunk(n int, off int64) (bs []byte, isEOF bool, err error) 
 
 // readLoaned reads up to m bytes with credits already loaned for them.
 func (f *File) readLoaned(creditCharge uint16, m int, off int64) (bs []byte, err error) {
-	var responded bool
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(creditCharge)
-		}
-	}()
-
 	req := &ReadRequest{
 		Padding:         0,
 		Flags:           0,
@@ -1410,7 +1372,7 @@ func (f *File) readLoaned(creditCharge uint16, m int, off int64) (bs []byte, err
 
 	req.CreditCharge = creditCharge
 
-	res, responded, err := f.sendRecvResponded(SMB2_READ, req)
+	res, err := f.sendRecv(SMB2_READ, req)
 	if err != nil {
 		return nil, err
 	}
@@ -1651,18 +1613,12 @@ func (f *File) Sync() (err error) {
 	req := new(FlushRequest)
 	req.FileId = f.fd
 
-	var responded bool
 	req.CreditCharge, _, err = f.fs.loanCredit(0)
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(req.CreditCharge)
-		}
-	}()
 	if err != nil {
 		return &os.PathError{Op: "sync", Path: f.name, Err: err}
 	}
 
-	res, responded, err := f.sendRecvResponded(SMB2_FLUSH, req)
+	res, err := f.sendRecv(SMB2_FLUSH, req)
 	if err != nil {
 		return &os.PathError{Op: "sync", Path: f.name, Err: err}
 	}
@@ -1886,13 +1842,6 @@ func (f *File) writeAtChunk(b []byte, off int64) (n int, err error) {
 
 // writeLoaned writes b with credits already loaned for it.
 func (f *File) writeLoaned(creditCharge uint16, b []byte, off int64) (n int, err error) {
-	var responded bool
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(creditCharge)
-		}
-	}()
-
 	req := &WriteRequest{
 		Flags:            0,
 		Channel:          0,
@@ -1906,7 +1855,7 @@ func (f *File) writeLoaned(creditCharge uint16, b []byte, off int64) (n int, err
 
 	req.CreditCharge = creditCharge
 
-	res, responded, err := f.sendRecvResponded(SMB2_WRITE, req)
+	res, err := f.sendRecv(SMB2_WRITE, req)
 	if err != nil {
 		return 0, err
 	}
@@ -2451,13 +2400,7 @@ func (f *File) ioctl(req *IoctlRequest) (output []byte, err error) {
 	}
 
 	var granted int
-	var responded bool
 	req.CreditCharge, granted, err = f.fs.loanCredit(payloadSize)
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(req.CreditCharge)
-		}
-	}()
 	if err != nil {
 		return nil, err
 	}
@@ -2473,6 +2416,8 @@ func (f *File) ioctl(req *IoctlRequest) (output []byte, err error) {
 			floor = int(req.MaxInputResponse) + 1
 		}
 		if err = checkCreditGrant(granted, floor); err != nil {
+			f.fs.chargeCredit(req.CreditCharge)
+
 			return nil, err
 		}
 		req.MaxOutputResponse = uint32(granted - int(req.MaxInputResponse))
@@ -2480,7 +2425,7 @@ func (f *File) ioctl(req *IoctlRequest) (output []byte, err error) {
 
 	req.FileId = f.fd
 
-	res, responded, err := f.sendRecvResponded(SMB2_IOCTL, req)
+	res, err := f.sendRecv(SMB2_IOCTL, req)
 	if err != nil {
 		r := IoctlResponseDecoder(res)
 		if r.IsInvalid() {
@@ -2523,13 +2468,7 @@ func (f *File) readdir(pattern string) (fi []os.FileInfo, err error) {
 	}
 
 	var granted int
-	var responded bool
 	req.CreditCharge, granted, err = f.fs.loanCredit(payloadSize)
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(req.CreditCharge)
-		}
-	}()
 	if err != nil {
 		return nil, err
 	}
@@ -2542,7 +2481,7 @@ func (f *File) readdir(pattern string) (fi []os.FileInfo, err error) {
 
 	req.FileId = f.fd
 
-	res, responded, err := f.sendRecvResponded(SMB2_QUERY_DIRECTORY, req)
+	res, err := f.sendRecv(SMB2_QUERY_DIRECTORY, req)
 	if err != nil {
 		return nil, err
 	}
@@ -2627,19 +2566,15 @@ func (f *File) queryInfo(req *QueryInfoRequest) (infoBytes []byte, err error) {
 
 func (f *File) queryInfoOnce(req *QueryInfoRequest, payloadSize int) (infoBytes []byte, err error) {
 	var granted int
-	var responded bool
 	req.CreditCharge, granted, err = f.fs.loanCredit(payloadSize)
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(req.CreditCharge)
-		}
-	}()
 	if err != nil {
 		return nil, err
 	}
 
 	if granted < payloadSize {
 		if err = checkCreditGrant(granted, f.encodeSize(req.Input)); err != nil {
+			f.fs.chargeCredit(req.CreditCharge)
+
 			return nil, err
 		}
 		req.OutputBufferLength = uint32(granted)
@@ -2647,7 +2582,7 @@ func (f *File) queryInfoOnce(req *QueryInfoRequest, payloadSize int) (infoBytes 
 
 	req.FileId = f.fd
 
-	res, responded, err := f.sendRecvResponded(SMB2_QUERY_INFO, req)
+	res, err := f.sendRecv(SMB2_QUERY_INFO, req)
 	if err != nil {
 		return nil, err
 	}
@@ -2668,13 +2603,7 @@ func (f *File) setInfo(req *SetInfoRequest) (err error) {
 	}
 
 	var granted int
-	var responded bool
 	req.CreditCharge, granted, err = f.fs.loanCredit(payloadSize)
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(req.CreditCharge)
-		}
-	}()
 	if err != nil {
 		return err
 	}
@@ -2684,6 +2613,8 @@ func (f *File) setInfo(req *SetInfoRequest) (err error) {
 	// a complete grant returns payloadSize and satisfies it trivially, so the
 	// "granted < payloadSize" guard the other paths need would be noise here.
 	if err = checkCreditGrant(granted, payloadSize); err != nil {
+		f.fs.chargeCredit(req.CreditCharge)
+
 		return err
 	}
 
@@ -2691,7 +2622,7 @@ func (f *File) setInfo(req *SetInfoRequest) (err error) {
 
 	req.InfoType = SMB2_0_INFO_FILE
 
-	res, responded, err := f.sendRecvResponded(SMB2_SET_INFO, req)
+	res, err := f.sendRecv(SMB2_SET_INFO, req)
 	if err != nil {
 		return err
 	}
@@ -2706,10 +2637,6 @@ func (f *File) setInfo(req *SetInfoRequest) (err error) {
 
 func (f *File) sendRecv(cmd uint16, req Packet) (res []byte, err error) {
 	return f.fs.sendRecv(cmd, req)
-}
-
-func (f *File) sendRecvResponded(cmd uint16, req Packet) (res []byte, responded bool, err error) {
-	return f.fs.sendRecvResponded(cmd, req)
 }
 
 type FileStat struct {

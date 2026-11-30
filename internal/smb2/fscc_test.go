@@ -219,6 +219,73 @@ func TestFileDirectoryInformationDecoderFileNameSliceableWhenValid(t *testing.T)
 	}
 }
 
+// idFullDirectoryEntry builds a FileIdFullDirectoryInformation entry of total
+// length n whose FileNameLength field carries nameLen.
+func idFullDirectoryEntry(n int, nameLen uint32) FileIdFullDirectoryInformationDecoder {
+	b := make([]byte, n)
+	if n >= 64 {
+		le.PutUint32(b[60:64], nameLen)
+	}
+	return FileIdFullDirectoryInformationDecoder(b)
+}
+
+// The same two traps as FileDirectoryInformation's guard, moved to the 80-byte
+// fixed part: an entry long enough to hold FileNameLength but not EaSize and
+// FileId, and a FileNameLength that wraps 80+len in uint32.
+func TestFileIdFullDirectoryInformationDecoderIsInvalid(t *testing.T) {
+	tests := []struct {
+		name    string
+		buf     FileIdFullDirectoryInformationDecoder
+		invalid bool
+	}{
+		{"empty", FileIdFullDirectoryInformationDecoder(nil), true},
+		{"holds FileNameLength but not FileId", idFullDirectoryEntry(72, 0), true},
+		{"shorter than the fixed fields", idFullDirectoryEntry(79, 0), true},
+		{"fixed fields only, empty name", idFullDirectoryEntry(80, 0), false},
+		{"name fully present", idFullDirectoryEntry(88, 8), false},
+		{"name one byte short", idFullDirectoryEntry(87, 8), true},
+		{"FileNameLength wraps the sum to 79", idFullDirectoryEntry(80, 0xFFFFFFFF), true},
+		{"FileNameLength wraps the sum to 0", idFullDirectoryEntry(80, 0xFFFFFFB0), true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("IsInvalid() panicked (len=%d): %v", len(tt.buf), r)
+				}
+			}()
+			if got := tt.buf.IsInvalid(); got != tt.invalid {
+				t.Errorf("IsInvalid() = %v, want %v", got, tt.invalid)
+			}
+		})
+	}
+}
+
+func TestFileIdFullDirectoryInformationDecoderFileNameSliceableWhenValid(t *testing.T) {
+	cases := []FileIdFullDirectoryInformationDecoder{
+		idFullDirectoryEntry(80, 0),
+		idFullDirectoryEntry(88, 8),
+		idFullDirectoryEntry(80, 0xFFFFFFFF),
+		idFullDirectoryEntry(80, 0xFFFFFFB0),
+	}
+
+	for _, c := range cases {
+		if c.IsInvalid() {
+			continue
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("FileName() panicked on a buffer IsInvalid cleared (len=%d, FileNameLength=%d): %v",
+						len(c), c.FileNameLength(), r)
+				}
+			}()
+			_ = c.FileName()
+		}()
+	}
+}
+
 // nameInfo builds a FileNameInformation buffer of total length n whose
 // FileNameLength field carries nameLen.
 func nameInfo(n int, nameLen uint32) FileNameInformationDecoder {

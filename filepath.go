@@ -40,6 +40,7 @@ import (
 	"unicode/utf8"
 
 	. "github.com/edulution-io/go-smb2/internal/erref"
+	. "github.com/edulution-io/go-smb2/internal/smb2"
 )
 
 // ErrBadPattern indicates a pattern was malformed.
@@ -319,7 +320,7 @@ func (fs *Share) glob(dir, pattern string, matches []string) (m []string, e erro
 
 L:
 	for {
-		dirents, err := d.readdir(simplifyPattern(pattern))
+		dirents, err := d.readdir(simplifyPattern(pattern), FileDirectoryInformation)
 		for _, st := range dirents {
 			names = append(names, st.Name())
 		}

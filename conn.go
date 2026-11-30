@@ -142,7 +142,12 @@ retry:
 		return nil, err
 	}
 
-	req.CreditCharge = 1
+	// MS-SMB2 3.2.4.1.6: the window starts at { 0 }, the credit openAccount
+	// seeds, and the NEGOTIATE consumes it like any other request.
+	req.CreditCharge, _, err = conn.loanCredit(0, ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	rr, err := conn.send(req, ctx)
 	if err != nil {
@@ -396,6 +401,9 @@ func (conn *conn) loanCredit(payloadSize int, ctx context.Context) (creditCharge
 	return creditCharge, 64 * 1024 * int(creditCharge), nil
 }
 
+// chargeCredit returns credits a caller loaned for a request it never handed
+// to send. Once send has the request, the credits are its: sendWith returns
+// them if it refuses the request, and otherwise only the response does.
 func (conn *conn) chargeCredit(creditCharge uint16) {
 	conn.account.charge(creditCharge, creditCharge)
 }
@@ -404,11 +412,14 @@ func (conn *conn) send(req Packet, ctx context.Context) (rr *requestResponse, er
 	return conn.sendWith(req, nil, ctx)
 }
 
+// sendWith numbers req and hands it to the sender. req.CreditCharge must
+// have been loaned from conn.account; see chargeCredit for who returns it.
 func (conn *conn) sendWith(req Packet, tc *treeConn, ctx context.Context) (rr *requestResponse, err error) {
 	conn.m.Lock()
 
 	if conn.err != nil {
 		conn.m.Unlock()
+		conn.refuse(req)
 
 		return nil, conn.err
 	}
@@ -416,6 +427,7 @@ func (conn *conn) sendWith(req Packet, tc *treeConn, ctx context.Context) (rr *r
 	select {
 	case <-ctx.Done():
 		conn.m.Unlock()
+		conn.refuse(req)
 
 		return nil, &ContextError{Err: ctx.Err()}
 	default:
@@ -426,10 +438,18 @@ func (conn *conn) sendWith(req Packet, tc *treeConn, ctx context.Context) (rr *r
 
 	conn.m.Unlock()
 
+	// The request now holds message ids, and a server does not move its
+	// window past an id it never received (MS-SMB2 3.3.1.1). It has to reach
+	// the server even if the caller stops waiting, and its credits come back
+	// only with its response.
+
 	// Encoding, signing and encrypting run outside the lock, so goroutines
 	// sharing the connection prepare their requests in parallel.
 	if err := conn.encodeRequest(rr, req); err != nil {
 		conn.outstandingRequests.pop(rr.msgId)
+
+		// Its ids can never be sent now, so the connection cannot go on.
+		_ = conn.t.Close()
 
 		return nil, err
 	}
@@ -440,18 +460,6 @@ func (conn *conn) sendWith(req Packet, tc *treeConn, ctx context.Context) (rr *r
 	// always reports the write, even if the receiver stops meanwhile.
 	select {
 	case conn.write <- out:
-		select {
-		case err = <-out.err:
-			if err != nil {
-				conn.outstandingRequests.pop(rr.msgId)
-
-				return nil, &TransportError{err}
-			}
-		case <-ctx.Done():
-			conn.outstandingRequests.pop(rr.msgId)
-
-			return nil, &ContextError{Err: ctx.Err()}
-		}
 	case <-conn.wdone:
 		// The receiver stopped after this request was registered; without the
 		// lock held, the sender may be gone too. conn.err is set before wdone
@@ -460,12 +468,44 @@ func (conn *conn) sendWith(req Packet, tc *treeConn, ctx context.Context) (rr *r
 
 		return nil, conn.err
 	case <-ctx.Done():
-		conn.outstandingRequests.pop(rr.msgId)
+		go conn.deliver(rr, out)
 
 		return nil, &ContextError{Err: ctx.Err()}
 	}
 
+	select {
+	case err = <-out.err:
+		if err != nil {
+			conn.outstandingRequests.pop(rr.msgId)
+
+			return nil, &TransportError{err}
+		}
+	case <-ctx.Done():
+		return nil, &ContextError{Err: ctx.Err()}
+	}
+
 	return rr, nil
+}
+
+// refuse returns the credits of a request sendWith turns away before it is
+// numbered. A CANCEL is not charged (MS-SMB2 3.2.4.1.6).
+func (conn *conn) refuse(req Packet) {
+	if _, ok := req.(*CancelRequest); !ok {
+		conn.chargeCredit(req.Header().CreditCharge)
+	}
+}
+
+// deliver hands the sender a request whose caller stopped waiting before the
+// sender took it.
+func (conn *conn) deliver(rr *requestResponse, out *outgoing) {
+	select {
+	case conn.write <- out:
+		if err := <-out.err; err != nil {
+			conn.outstandingRequests.pop(rr.msgId)
+		}
+	case <-conn.wdone:
+		conn.outstandingRequests.pop(rr.msgId)
+	}
 }
 
 // registerRequest assigns the message id and credits and registers the
@@ -578,8 +618,8 @@ func (conn *conn) recv(rr *requestResponse) ([]byte, error) {
 		}
 		return pkt, nil
 	case <-rr.ctx.Done():
-		conn.outstandingRequests.pop(rr.msgId)
-
+		// rr stays registered, so that conn.tryHandle books the credits its
+		// response grants when it arrives.
 		return nil, &ContextError{Err: rr.ctx.Err()}
 	}
 }

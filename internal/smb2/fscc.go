@@ -16,6 +16,7 @@ const (
 	IO_REPARSE_TAG_SIS             = 0x80000007
 	IO_REPARSE_TAG_DFS             = 0x8000000A
 	IO_REPARSE_TAG_DFSR            = 0x80000012
+	IO_REPARSE_TAG_DEDUP           = 0x80000013
 	IO_REPARSE_TAG_FILTER_MANAGER  = 0x8000000B
 	IO_REPARSE_TAG_SYMLINK         = 0xA000000C
 )
@@ -356,6 +357,73 @@ func (c FileDirectoryInformationDecoder) FileNameLength() uint32 {
 
 func (c FileDirectoryInformationDecoder) FileName() string {
 	return utf16le.DecodeToString(c[64 : 64+int(c.FileNameLength())])
+}
+
+// FileIdFullDirectoryInformationDecoder reads a FILE_ID_FULL_DIR_INFORMATION
+// entry (MS-FSCC 2.4.24): the FileDirectoryInformation fields, then EaSize,
+// Reserved and FileId, with the name at 80 rather than 64.
+type FileIdFullDirectoryInformationDecoder []byte
+
+func (c FileIdFullDirectoryInformationDecoder) IsInvalid() bool {
+	if len(c) < 80 {
+		return true
+	}
+
+	return uint64(len(c)) < 80+uint64(c.FileNameLength())
+}
+
+func (c FileIdFullDirectoryInformationDecoder) NextEntryOffset() uint32 {
+	return le.Uint32(c[:4])
+}
+
+func (c FileIdFullDirectoryInformationDecoder) FileIndex() uint32 {
+	return le.Uint32(c[4:8])
+}
+
+func (c FileIdFullDirectoryInformationDecoder) CreationTime() FiletimeDecoder {
+	return FiletimeDecoder(c[8:16])
+}
+
+func (c FileIdFullDirectoryInformationDecoder) LastAccessTime() FiletimeDecoder {
+	return FiletimeDecoder(c[16:24])
+}
+
+func (c FileIdFullDirectoryInformationDecoder) LastWriteTime() FiletimeDecoder {
+	return FiletimeDecoder(c[24:32])
+}
+
+func (c FileIdFullDirectoryInformationDecoder) ChangeTime() FiletimeDecoder {
+	return FiletimeDecoder(c[32:40])
+}
+
+func (c FileIdFullDirectoryInformationDecoder) EndOfFile() int64 {
+	return int64(le.Uint64(c[40:48]))
+}
+
+func (c FileIdFullDirectoryInformationDecoder) AllocationSize() int64 {
+	return int64(le.Uint64(c[48:56]))
+}
+
+func (c FileIdFullDirectoryInformationDecoder) FileAttributes() uint32 {
+	return le.Uint32(c[56:60])
+}
+
+func (c FileIdFullDirectoryInformationDecoder) FileNameLength() uint32 {
+	return le.Uint32(c[60:64])
+}
+
+// EaSize holds the reparse tag, not an EA length, when FileAttributes has
+// FILE_ATTRIBUTE_REPARSE_POINT.
+func (c FileIdFullDirectoryInformationDecoder) EaSize() uint32 {
+	return le.Uint32(c[64:68])
+}
+
+func (c FileIdFullDirectoryInformationDecoder) FileId() uint64 {
+	return le.Uint64(c[72:80])
+}
+
+func (c FileIdFullDirectoryInformationDecoder) FileName() string {
+	return utf16le.DecodeToString(c[80 : 80+int(c.FileNameLength())])
 }
 
 type FileRenameInformationType2Encoder struct {

@@ -37,8 +37,13 @@ type fakeServer struct {
 	dialect uint16
 	// signingOptional leaves signing enabled but not required.
 	signingOptional bool
+	// largeMTU advertises SMB2_GLOBAL_CAP_LARGE_MTU and 1 MiB transfers, so
+	// that reads and writes carry multi-credit charges.
+	largeMTU bool
 	// files, when set, answers the requests after the login.
-	files *fakeFiles
+	files interface {
+		serve(conn net.Conn, key []byte)
+	}
 }
 
 func readFrame(c net.Conn) ([]byte, error) {
@@ -135,6 +140,13 @@ func (s *fakeServer) serve() {
 	resp := negotiateResponse(req, dialect)
 	if s.signingOptional {
 		binary.LittleEndian.PutUint16(resp[64+2:], SMB2_NEGOTIATE_SIGNING_ENABLED)
+	}
+	if s.largeMTU {
+		le := binary.LittleEndian
+		le.PutUint32(resp[64+24:], SMB2_GLOBAL_CAP_LARGE_MTU)
+		le.PutUint32(resp[64+28:], 1<<20) // MaxTransactSize
+		le.PutUint32(resp[64+32:], 1<<20) // MaxReadSize
+		le.PutUint32(resp[64+36:], 1<<20) // MaxWriteSize
 	}
 	if writeFrame(s.conn, resp) != nil {
 		return

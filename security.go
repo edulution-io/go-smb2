@@ -52,6 +52,46 @@ func (f *File) GetSecurityDescriptor() (*SecurityDescriptor, error) {
 	return sd, nil
 }
 
+// GetSecurityDescriptor reads the Owner, Group and DACL of name, following
+// symbolic links. Unlike Open and File.GetSecurityDescriptor, it opens with
+// READ_CONTROL alone and shares read, write and delete: a server checks share
+// access only for an open that asks for data access or DELETE (MS-FSA
+// 2.1.5.1.2.2), so a file another client holds open without read sharing
+// still answers instead of failing with STATUS_SHARING_VIOLATION.
+func (fs *Share) GetSecurityDescriptor(name string) (*SecurityDescriptor, error) {
+	name = normPath(name)
+
+	if err := validatePath("get_security_descriptor", name, false); err != nil {
+		return nil, err
+	}
+
+	create := &CreateRequest{
+		SecurityFlags:        0,
+		RequestedOplockLevel: SMB2_OPLOCK_LEVEL_NONE,
+		ImpersonationLevel:   Impersonation,
+		SmbCreateFlags:       0,
+		DesiredAccess:        READ_CONTROL,
+		FileAttributes:       FILE_ATTRIBUTE_NORMAL,
+		ShareAccess:          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		CreateDisposition:    FILE_OPEN,
+		CreateOptions:        0,
+	}
+
+	f, err := fs.createFile(name, create, true)
+	if err != nil {
+		return nil, &os.PathError{Op: "get_security_descriptor", Path: name, Err: err}
+	}
+
+	sd, err := f.getSecurityDescriptor()
+	if e := f.close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return nil, &os.PathError{Op: "get_security_descriptor", Path: name, Err: err}
+	}
+	return sd, nil
+}
+
 func (f *File) getSecurityDescriptor() (*SecurityDescriptor, error) {
 	req := &QueryInfoRequest{
 		InfoType:      INFO_SECURITY,

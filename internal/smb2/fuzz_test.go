@@ -39,6 +39,7 @@ var serverDecoders = []reflect.Type{
 	reflect.TypeOf(SrvRequestResumeKeyResponseDecoder(nil)),
 	reflect.TypeOf(SrvCopychunkResponseDecoder(nil)),
 	reflect.TypeOf(FileDirectoryInformationDecoder(nil)),
+	reflect.TypeOf(FileIdFullDirectoryInformationDecoder(nil)),
 	reflect.TypeOf(FileFsFullSizeInformationDecoder(nil)),
 	reflect.TypeOf(FileQuotaInformationDecoder(nil)),
 	reflect.TypeOf(FileEndOfFileInformationDecoder(nil)),

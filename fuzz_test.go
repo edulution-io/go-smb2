@@ -24,9 +24,11 @@ func FuzzParseSecurityDescriptor(f *testing.F) {
 func FuzzParseDirectoryEntries(f *testing.F) {
 	f.Add([]byte{})
 	f.Add(dirInfoEntry("a.txt", 0))
+	f.Add(idFullDirInfoEntry("a.txt", FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_DEDUP, 1))
 
 	f.Fuzz(func(t *testing.T, b []byte) {
-		_, _ = parseDirectoryEntries(b)
+		_, _ = parseDirectoryEntries(b, FileDirectoryInformation)
+		_, _ = parseDirectoryEntries(b, FileIdFullDirectoryInformation)
 	})
 }
 

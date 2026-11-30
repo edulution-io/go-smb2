@@ -10,7 +10,7 @@ import (
 )
 
 // fakeFiles serves one file on a disk share after a fakeServer login, for
-// reads and writes. Like a
+// reads, writes, its security descriptor and a directory listing. Like a
 // server enforcing an append-only handle, it appends every WRITE to the file
 // whatever its offset when appendOnly is set. It grants enough credits for
 // pipelining and records whether a request arrived while a WRITE was still
@@ -18,8 +18,18 @@ import (
 type fakeFiles struct {
 	appendOnly bool
 
+	// shareFlags and shareCapabilities fill the TREE_CONNECT response.
+	shareFlags, shareCapabilities uint32
+	// securityDescriptor answers a QUERY_INFO for security information.
+	securityDescriptor []byte
+	// listing answers the first QUERY_DIRECTORY; the ones after it get
+	// STATUS_NO_MORE_FILES.
+	listing []byte
+
 	data       []byte
 	overlapped bool
+	// requests holds every request after the login, in arrival order.
+	requests [][]byte
 }
 
 func (f *fakeFiles) serve(conn net.Conn, key []byte) {
@@ -71,12 +81,15 @@ func (f *fakeFiles) serve(conn net.Conn, key []byte) {
 }
 
 func (f *fakeFiles) answer(req []byte) []byte {
+	f.requests = append(f.requests, req)
 	le := binary.LittleEndian
 	switch PacketCodec(req).Command() {
 	case SMB2_TREE_CONNECT:
 		body := make([]byte, 16)
 		le.PutUint16(body[0:], 16)
 		body[2] = SMB2_SHARE_TYPE_DISK
+		le.PutUint32(body[4:], f.shareFlags)
+		le.PutUint32(body[8:], f.shareCapabilities)
 		return response(req, STATUS_SUCCESS, body)
 	case SMB2_CREATE:
 		body := make([]byte, 88)
@@ -85,11 +98,32 @@ func (f *fakeFiles) answer(req []byte) []byte {
 		body[64] = 1                                 // FileId
 		return response(req, STATUS_SUCCESS, body)
 	case SMB2_QUERY_INFO:
+		if QueryInfoRequestDecoder(req[64:]).InfoType() == INFO_SECURITY {
+			body := make([]byte, 8+len(f.securityDescriptor))
+			le.PutUint16(body[0:], 9)
+			le.PutUint16(body[2:], 64+8)
+			le.PutUint32(body[4:], uint32(len(f.securityDescriptor)))
+			copy(body[8:], f.securityDescriptor)
+			return response(req, STATUS_SUCCESS, body)
+		}
 		body := make([]byte, 8+24) // FileStandardInformation
 		le.PutUint16(body[0:], 9)
 		le.PutUint16(body[2:], 64+8)
 		le.PutUint32(body[4:], 24)
 		le.PutUint64(body[8+8:], uint64(len(f.data)))
+		return response(req, STATUS_SUCCESS, body)
+	case SMB2_QUERY_DIRECTORY:
+		if f.listing == nil {
+			body := make([]byte, 9)
+			le.PutUint16(body[0:], 9)
+			return response(req, STATUS_NO_MORE_FILES, body)
+		}
+		body := make([]byte, 8+len(f.listing))
+		le.PutUint16(body[0:], 9)
+		le.PutUint16(body[2:], 64+8)
+		le.PutUint32(body[4:], uint32(len(f.listing)))
+		copy(body[8:], f.listing)
+		f.listing = nil
 		return response(req, STATUS_SUCCESS, body)
 	case SMB2_WRITE:
 		w := WriteRequestDecoder(req[64:])

@@ -42,7 +42,11 @@ func sessionSetup(conn *conn, i Initiator, ctx context.Context) (*session, error
 		req.SecurityMode = SMB2_NEGOTIATE_SIGNING_ENABLED
 	}
 
-	req.CreditCharge = 1
+	// initRequest after the loan, so that the grant refills this request too.
+	req.CreditCharge, _, err = conn.loanCredit(0, ctx)
+	if err != nil {
+		return nil, err
+	}
 	req.CreditRequestResponse = conn.account.initRequest()
 
 	rr, err := conn.send(req, ctx)
@@ -107,6 +111,11 @@ func sessionSetup(conn *conn, i Initiator, ctx context.Context) (*session, error
 	req.SecurityBuffer = outputToken
 
 	req.CreditRequestResponse = 0
+
+	req.CreditCharge, _, err = conn.loanCredit(0, ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	// We set session before sending packet just for setting hdr.SessionId.
 	// But, we should not permit access from receiver until the session information is completed.
@@ -306,9 +315,13 @@ type session struct {
 func (s *session) logoff(ctx context.Context) error {
 	req := new(LogoffRequest)
 
-	req.CreditCharge = 1
+	creditCharge, _, err := s.conn.loanCredit(0, ctx)
+	if err != nil {
+		return err
+	}
+	req.CreditCharge = creditCharge
 
-	_, err := s.sendRecv(SMB2_LOGOFF, req, ctx)
+	_, err = s.sendRecv(SMB2_LOGOFF, req, ctx)
 	if err != nil {
 		return err
 	}

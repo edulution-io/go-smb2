@@ -267,6 +267,21 @@ func (fs *Share) Umount() error {
 	return fs.treeConn.disconnect(fs.ctx)
 }
 
+// ShareFlags returns the ShareFlags of the share's TREE_CONNECT response
+// (MS-SMB2 2.2.10).
+func (fs *Share) ShareFlags() uint32 {
+	return fs.shareFlags
+}
+
+// Capabilities returns the Capabilities of the share's TREE_CONNECT response
+// (MS-SMB2 2.2.10). A DFS share has SMB2_SHARE_CAP_DFS (0x8) here: MS-SMB2
+// 3.3.5.7 requires it, while SMB2_SHAREFLAG_DFS and SMB2_SHAREFLAG_DFS_ROOT
+// in ShareFlags are optional and Windows never sets them (MS-SMB2 <297>,
+// <298>).
+func (fs *Share) Capabilities() uint32 {
+	return fs.shareCapabilities
+}
+
 func (fs *Share) Create(name string) (*File, error) {
 	return fs.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
 }
@@ -835,13 +850,26 @@ func (fs *Share) Chmod(name string, mode os.FileMode) error {
 }
 
 func (fs *Share) ReadDir(dirname string) ([]os.FileInfo, error) {
+	return fs.readDir(dirname, FileDirectoryInformation)
+}
+
+// ReadDirFull is ReadDir asking for FileIdFullDirectoryInformation (MS-FSCC
+// 2.4.24) instead of FileDirectoryInformation, so that each entry's *FileStat
+// also carries its ReparseTag and FileId. A server need not support the
+// class; one that does not fails the call with STATUS_NOT_SUPPORTED (MS-SMB2
+// 3.3.5.18).
+func (fs *Share) ReadDirFull(dirname string) ([]os.FileInfo, error) {
+	return fs.readDir(dirname, FileIdFullDirectoryInformation)
+}
+
+func (fs *Share) readDir(dirname string, class uint8) ([]os.FileInfo, error) {
 	f, err := fs.Open(dirname)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
 
-	fis, err := f.Readdir(-1)
+	fis, err := f.readdirClass(-1, class)
 	if err != nil {
 		return nil, err
 	}
@@ -951,20 +979,14 @@ func (fs *Share) createFile(name string, req *CreateRequest, followSymlinks bool
 		return fs.createFileRec(name, req)
 	}
 
-	var responded bool
 	req.CreditCharge, _, err = fs.loanCredit(0)
-	defer func() {
-		if err != nil && !responded {
-			fs.chargeCredit(req.CreditCharge)
-		}
-	}()
 	if err != nil {
 		return nil, err
 	}
 
 	req.Name = name
 
-	res, responded, err := fs.sendRecvResponded(SMB2_CREATE, req)
+	res, err := fs.sendRecv(SMB2_CREATE, req)
 	if err != nil {
 		return nil, err
 	}
@@ -981,26 +1003,14 @@ func (fs *Share) createFile(name string, req *CreateRequest, followSymlinks bool
 
 func (fs *Share) createFileRec(name string, req *CreateRequest) (f *File, err error) {
 	for i := 0; i < clientMaxSymlinkDepth; i++ {
-		// creditCharge and responded are per iteration, so that each loan is
-		// returned - or not - on its own merits. A later iteration failing must
-		// not make an earlier one give its credits back a second time.
-		var creditCharge uint16
-		var responded bool
-
-		creditCharge, _, err = fs.loanCredit(0)
-		req.CreditCharge = creditCharge
-		defer func() {
-			if err != nil && !responded {
-				fs.chargeCredit(creditCharge)
-			}
-		}()
+		req.CreditCharge, _, err = fs.loanCredit(0)
 		if err != nil {
 			return nil, err
 		}
 
 		req.Name = name
 
-		res, responded, err := fs.sendRecvResponded(SMB2_CREATE, req)
+		res, err := fs.sendRecv(SMB2_CREATE, req)
 		if err != nil {
 			if rerr, ok := err.(*ResponseError); ok && NtStatus(rerr.Code) == STATUS_STOPPED_ON_SYMLINK {
 				if len(rerr.data) > 0 {
@@ -1055,34 +1065,17 @@ func evalSymlinkError(name string, errData []byte) (string, error) {
 }
 
 func (fs *Share) sendRecv(cmd uint16, req Packet) (res []byte, err error) {
-	res, _, err = fs.sendRecvResponded(cmd, req)
-	return res, err
-}
-
-// sendRecvResponded behaves like sendRecv and additionally reports whether a
-// response packet came back.
-//
-// It exists for the credit accounting. conn.tryHandle charges the credits the
-// server granted the moment it hands a response over, and only then - the path
-// that sets rr.err instead charges nothing. A caller that returns its loan when
-// the call fails must therefore skip that return once a response arrived, or
-// the credits go back twice and the client ends up believing it holds credits
-// the server never granted. Every error accept reports comes from a response
-// that was already charged.
-func (fs *Share) sendRecvResponded(cmd uint16, req Packet) (res []byte, responded bool, err error) {
 	rr, err := fs.send(req, fs.ctx)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 
 	pkt, err := fs.recv(rr)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 
-	res, err = accept(cmd, pkt)
-
-	return res, true, err
+	return accept(cmd, pkt)
 }
 
 func (fs *Share) loanCredit(payloadSize int) (creditCharge uint16, grantedPayloadSize int, err error) {
@@ -1161,7 +1154,11 @@ func (f *File) close() error {
 		Flags: 0,
 	}
 
-	req.CreditCharge = 1
+	creditCharge, _, err := f.fs.loanCredit(0)
+	if err != nil {
+		return err
+	}
+	req.CreditCharge = creditCharge
 
 	req.FileId = f.fd
 
@@ -1388,13 +1385,6 @@ func (f *File) readAtChunk(n int, off int64) (bs []byte, isEOF bool, err error) 
 
 // readLoaned reads up to m bytes with credits already loaned for them.
 func (f *File) readLoaned(creditCharge uint16, m int, off int64) (bs []byte, err error) {
-	var responded bool
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(creditCharge)
-		}
-	}()
-
 	req := &ReadRequest{
 		Padding:         0,
 		Flags:           0,
@@ -1410,7 +1400,7 @@ func (f *File) readLoaned(creditCharge uint16, m int, off int64) (bs []byte, err
 
 	req.CreditCharge = creditCharge
 
-	res, responded, err := f.sendRecvResponded(SMB2_READ, req)
+	res, err := f.sendRecv(SMB2_READ, req)
 	if err != nil {
 		return nil, err
 	}
@@ -1429,6 +1419,10 @@ func (f *File) readLoaned(creditCharge uint16, m int, off int64) (bs []byte, err
 }
 
 func (f *File) Readdir(n int) (fi []os.FileInfo, err error) {
+	return f.readdirClass(n, FileDirectoryInformation)
+}
+
+func (f *File) readdirClass(n int, class uint8) (fi []os.FileInfo, err error) {
 	f.m.Lock()
 	defer f.m.Unlock()
 
@@ -1437,7 +1431,7 @@ func (f *File) Readdir(n int) (fi []os.FileInfo, err error) {
 			f.dirents = []os.FileInfo{}
 		}
 		for n <= 0 || n > len(f.dirents) {
-			dirents, err := f.readdir("*")
+			dirents, err := f.readdir("*", class)
 			if len(dirents) > 0 {
 				f.dirents = append(f.dirents, dirents...)
 			}
@@ -1651,18 +1645,12 @@ func (f *File) Sync() (err error) {
 	req := new(FlushRequest)
 	req.FileId = f.fd
 
-	var responded bool
 	req.CreditCharge, _, err = f.fs.loanCredit(0)
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(req.CreditCharge)
-		}
-	}()
 	if err != nil {
 		return &os.PathError{Op: "sync", Path: f.name, Err: err}
 	}
 
-	res, responded, err := f.sendRecvResponded(SMB2_FLUSH, req)
+	res, err := f.sendRecv(SMB2_FLUSH, req)
 	if err != nil {
 		return &os.PathError{Op: "sync", Path: f.name, Err: err}
 	}
@@ -1886,13 +1874,6 @@ func (f *File) writeAtChunk(b []byte, off int64) (n int, err error) {
 
 // writeLoaned writes b with credits already loaned for it.
 func (f *File) writeLoaned(creditCharge uint16, b []byte, off int64) (n int, err error) {
-	var responded bool
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(creditCharge)
-		}
-	}()
-
 	req := &WriteRequest{
 		Flags:            0,
 		Channel:          0,
@@ -1906,7 +1887,7 @@ func (f *File) writeLoaned(creditCharge uint16, b []byte, off int64) (n int, err
 
 	req.CreditCharge = creditCharge
 
-	res, responded, err := f.sendRecvResponded(SMB2_WRITE, req)
+	res, err := f.sendRecv(SMB2_WRITE, req)
 	if err != nil {
 		return 0, err
 	}
@@ -2451,13 +2432,7 @@ func (f *File) ioctl(req *IoctlRequest) (output []byte, err error) {
 	}
 
 	var granted int
-	var responded bool
 	req.CreditCharge, granted, err = f.fs.loanCredit(payloadSize)
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(req.CreditCharge)
-		}
-	}()
 	if err != nil {
 		return nil, err
 	}
@@ -2473,6 +2448,8 @@ func (f *File) ioctl(req *IoctlRequest) (output []byte, err error) {
 			floor = int(req.MaxInputResponse) + 1
 		}
 		if err = checkCreditGrant(granted, floor); err != nil {
+			f.fs.chargeCredit(req.CreditCharge)
+
 			return nil, err
 		}
 		req.MaxOutputResponse = uint32(granted - int(req.MaxInputResponse))
@@ -2480,7 +2457,7 @@ func (f *File) ioctl(req *IoctlRequest) (output []byte, err error) {
 
 	req.FileId = f.fd
 
-	res, responded, err := f.sendRecvResponded(SMB2_IOCTL, req)
+	res, err := f.sendRecv(SMB2_IOCTL, req)
 	if err != nil {
 		r := IoctlResponseDecoder(res)
 		if r.IsInvalid() {
@@ -2507,9 +2484,9 @@ func ioctlOutput(r IoctlResponseDecoder, maxOutputResponse uint32, err error) ([
 	return output, err
 }
 
-func (f *File) readdir(pattern string) (fi []os.FileInfo, err error) {
+func (f *File) readdir(pattern string, class uint8) (fi []os.FileInfo, err error) {
 	req := &QueryDirectoryRequest{
-		FileInfoClass:      FileDirectoryInformation,
+		FileInfoClass:      class,
 		Flags:              0,
 		FileIndex:          0,
 		OutputBufferLength: uint32(f.maxTransactSize()),
@@ -2523,13 +2500,7 @@ func (f *File) readdir(pattern string) (fi []os.FileInfo, err error) {
 	}
 
 	var granted int
-	var responded bool
 	req.CreditCharge, granted, err = f.fs.loanCredit(payloadSize)
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(req.CreditCharge)
-		}
-	}()
 	if err != nil {
 		return nil, err
 	}
@@ -2542,7 +2513,7 @@ func (f *File) readdir(pattern string) (fi []os.FileInfo, err error) {
 
 	req.FileId = f.fd
 
-	res, responded, err := f.sendRecvResponded(SMB2_QUERY_DIRECTORY, req)
+	res, err := f.sendRecv(SMB2_QUERY_DIRECTORY, req)
 	if err != nil {
 		return nil, err
 	}
@@ -2552,23 +2523,26 @@ func (f *File) readdir(pattern string) (fi []os.FileInfo, err error) {
 		return nil, &InvalidResponseError{"broken query directory response format"}
 	}
 
-	return parseDirectoryEntries(r.OutputBuffer())
+	return parseDirectoryEntries(r.OutputBuffer(), class)
 }
 
-// parseDirectoryEntries walks the FILE_DIRECTORY_INFORMATION chain of a
-// QUERY_DIRECTORY response. Split out of readdir so the bounds check on the
-// server-controlled NextEntryOffset can be tested without a server.
-func parseDirectoryEntries(output []byte) (fi []os.FileInfo, err error) {
+// parseDirectoryEntries walks the chain of FileDirectoryInformation or
+// FileIdFullDirectoryInformation entries of a QUERY_DIRECTORY response. Split
+// out of readdir so the bounds check on the server-controlled NextEntryOffset
+// can be tested without a server.
+func parseDirectoryEntries(output []byte, class uint8) (fi []os.FileInfo, err error) {
 	for {
-		info := FileDirectoryInformationDecoder(output)
-		if info.IsInvalid() {
-			return nil, &InvalidResponseError{"broken query directory response format"}
-		}
+		var st *FileStat
+		var next uint32
+		var end uint64 // of the fixed fields and the name
 
-		name := info.FileName()
-
-		if name != "." && name != ".." {
-			fi = append(fi, &FileStat{
+		switch class {
+		case FileIdFullDirectoryInformation:
+			info := FileIdFullDirectoryInformationDecoder(output)
+			if info.IsInvalid() {
+				return nil, &InvalidResponseError{"broken query directory response format"}
+			}
+			st = &FileStat{
 				CreationTime:   time.Unix(0, info.CreationTime().Nanoseconds()),
 				LastAccessTime: time.Unix(0, info.LastAccessTime().Nanoseconds()),
 				LastWriteTime:  time.Unix(0, info.LastWriteTime().Nanoseconds()),
@@ -2576,20 +2550,44 @@ func parseDirectoryEntries(output []byte) (fi []os.FileInfo, err error) {
 				EndOfFile:      info.EndOfFile(),
 				AllocationSize: info.AllocationSize(),
 				FileAttributes: info.FileAttributes(),
-				FileName:       name,
-			})
+				FileName:       info.FileName(),
+				FileId:         info.FileId(),
+			}
+			if st.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+				st.ReparseTag = info.EaSize()
+			}
+			next, end = info.NextEntryOffset(), 80+uint64(info.FileNameLength())
+		default:
+			info := FileDirectoryInformationDecoder(output)
+			if info.IsInvalid() {
+				return nil, &InvalidResponseError{"broken query directory response format"}
+			}
+			st = &FileStat{
+				CreationTime:   time.Unix(0, info.CreationTime().Nanoseconds()),
+				LastAccessTime: time.Unix(0, info.LastAccessTime().Nanoseconds()),
+				LastWriteTime:  time.Unix(0, info.LastWriteTime().Nanoseconds()),
+				ChangeTime:     time.Unix(0, info.ChangeTime().Nanoseconds()),
+				EndOfFile:      info.EndOfFile(),
+				AllocationSize: info.AllocationSize(),
+				FileAttributes: info.FileAttributes(),
+				FileName:       info.FileName(),
+			}
+			next, end = info.NextEntryOffset(), 64+uint64(info.FileNameLength())
 		}
 
-		next := info.NextEntryOffset()
+		if st.FileName != "." && st.FileName != ".." {
+			fi = append(fi, st)
+		}
+
 		if next == 0 {
 			return fi, nil
 		}
 
 		// Server-controlled; slicing past the end would panic the caller.
-		// The 8-byte alignment MS-FSCC 2.4.10 requires also puts the next
-		// entry at or past the end of this one, so an offset that does not
-		// advance is malformed.
-		if uint64(next) < 64+uint64(info.FileNameLength()) || uint64(next) >= uint64(len(output)) {
+		// The 8-byte alignment MS-FSCC 2.4.10 and 2.4.24 require also puts
+		// the next entry at or past the end of this one, so an offset that
+		// does not advance is malformed.
+		if uint64(next) < end || uint64(next) >= uint64(len(output)) {
 			return nil, &InvalidResponseError{"broken query directory response format"}
 		}
 
@@ -2627,19 +2625,15 @@ func (f *File) queryInfo(req *QueryInfoRequest) (infoBytes []byte, err error) {
 
 func (f *File) queryInfoOnce(req *QueryInfoRequest, payloadSize int) (infoBytes []byte, err error) {
 	var granted int
-	var responded bool
 	req.CreditCharge, granted, err = f.fs.loanCredit(payloadSize)
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(req.CreditCharge)
-		}
-	}()
 	if err != nil {
 		return nil, err
 	}
 
 	if granted < payloadSize {
 		if err = checkCreditGrant(granted, f.encodeSize(req.Input)); err != nil {
+			f.fs.chargeCredit(req.CreditCharge)
+
 			return nil, err
 		}
 		req.OutputBufferLength = uint32(granted)
@@ -2647,7 +2641,7 @@ func (f *File) queryInfoOnce(req *QueryInfoRequest, payloadSize int) (infoBytes 
 
 	req.FileId = f.fd
 
-	res, responded, err := f.sendRecvResponded(SMB2_QUERY_INFO, req)
+	res, err := f.sendRecv(SMB2_QUERY_INFO, req)
 	if err != nil {
 		return nil, err
 	}
@@ -2668,13 +2662,7 @@ func (f *File) setInfo(req *SetInfoRequest) (err error) {
 	}
 
 	var granted int
-	var responded bool
 	req.CreditCharge, granted, err = f.fs.loanCredit(payloadSize)
-	defer func() {
-		if err != nil && !responded {
-			f.fs.chargeCredit(req.CreditCharge)
-		}
-	}()
 	if err != nil {
 		return err
 	}
@@ -2684,6 +2672,8 @@ func (f *File) setInfo(req *SetInfoRequest) (err error) {
 	// a complete grant returns payloadSize and satisfies it trivially, so the
 	// "granted < payloadSize" guard the other paths need would be noise here.
 	if err = checkCreditGrant(granted, payloadSize); err != nil {
+		f.fs.chargeCredit(req.CreditCharge)
+
 		return err
 	}
 
@@ -2691,7 +2681,7 @@ func (f *File) setInfo(req *SetInfoRequest) (err error) {
 
 	req.InfoType = SMB2_0_INFO_FILE
 
-	res, responded, err := f.sendRecvResponded(SMB2_SET_INFO, req)
+	res, err := f.sendRecv(SMB2_SET_INFO, req)
 	if err != nil {
 		return err
 	}
@@ -2708,10 +2698,6 @@ func (f *File) sendRecv(cmd uint16, req Packet) (res []byte, err error) {
 	return f.fs.sendRecv(cmd, req)
 }
 
-func (f *File) sendRecvResponded(cmd uint16, req Packet) (res []byte, responded bool, err error) {
-	return f.fs.sendRecvResponded(cmd, req)
-}
-
 type FileStat struct {
 	CreationTime   time.Time
 	LastAccessTime time.Time
@@ -2721,6 +2707,15 @@ type FileStat struct {
 	AllocationSize int64
 	FileAttributes uint32
 	FileName       string
+
+	// ReparseTag is the reparse point's tag (MS-FSCC 2.1.2.1) when
+	// FileAttributes has FILE_ATTRIBUTE_REPARSE_POINT. Only ReadDirFull
+	// fills it.
+	ReparseTag uint32
+
+	// FileId is the file's 64-bit ID (MS-FSCC 2.4.24). Only ReadDirFull
+	// fills it.
+	FileId uint64
 }
 
 func (fs *FileStat) Name() string {
